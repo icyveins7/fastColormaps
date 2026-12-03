@@ -74,6 +74,20 @@ public:
     return m_t;
   }
 
+  /**
+   * @brief Returns the elapsed time from the first event to the last.
+   *
+   * Fewer than two events yields zero. The duration uses the timer unit.
+   *
+   * @return Elapsed time in Tdur units.
+   */
+  double elapsed(){
+    if (m_t.size() < 2){
+      return 0;
+    }
+    return duration(m_t.front().first, m_t.back().first);
+  }
+
 private:
   std::vector<Event> m_t;
 
@@ -114,6 +128,11 @@ private:
   }
 };
 
+/** @brief Returns the microseconds unit label. */
+template <>
+inline std::string HighResolutionTimer<std::chrono::microseconds>::duration_string(){
+  return "us";
+}
 /** @brief Returns the milliseconds unit label. */
 template <>
 inline std::string HighResolutionTimer<std::chrono::milliseconds>::duration_string(){
