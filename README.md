@@ -14,7 +14,7 @@ With no argument, the benchmark times lookup, direct calculation, a scalar recip
 
 ## Measurements
 
-This run is `./build/lut_baseline` on 3 December 2026 in the cloud environment that built this branch: a virtualised Intel Xeon with AVX2, GCC 13.3, and the Release flags above. It is not a result from Gabriel's PC.
+This run is `./build/lut_baseline` on 3 December 2026 in the cloud environment that built this branch: a virtualised Intel Xeon with AVX2, GCC 13.3, and the Release flags above. It is not a result from a local machine.
 
 `recip` keeps the scalar loop and replaces the level-span division with a reciprocal multiply. That loop is left scalar so it does not pick up autovectorisation. `avx2` is the explicit AVX2 path, eight pixels at a time. GCC also turns the inlined direct division into a multiply, so the two scalar columns stay close. The AVX2 column is the gain from doing that arithmetic on eight pixels at once.
 
