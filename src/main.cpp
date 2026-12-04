@@ -1,3 +1,4 @@
+#include "linear_avx2.h"
 #include "lut.h"
 #include "timer.h"
 
@@ -32,6 +33,8 @@ constexpr size_t maximum_iterations = 1'000'000;
 struct SizeTiming {
   double lut_us;
   double direct_us;
+  double recip_us;
+  double avx2_us;
   double memcpy_us;
 };
 
@@ -182,12 +185,20 @@ double time_average_us(Tkernel&& kernel, size_t count) {
 void print_sweep_header() {
   std::printf(
     "Average time per call (us) and throughput (Gpix/s).\n"
+    "recip: scalar loop, level-span division replaced by a reciprocal multiply.\n"
+#if defined(__AVX2__)
+    "avx2: explicit AVX2 direct colours, 8 pixels at a time.\n"
+#else
+    "avx2: scalar fallback, AVX2 was not enabled at compile time.\n"
+#endif
     "Each pixel reads 4 input bytes and writes 4 output bytes"
     " (Gpix/s * 8 = GB/s).\n");
-  std::printf("%10s %14s %14s %14s %14s %14s %14s\n",
+  std::printf("%10s %14s %14s %14s %14s %14s %14s %14s %14s %14s %14s\n",
     "pixels",
     "lut_us", "lut_Gpix/s",
     "direct_us", "direct_Gpix/s",
+    "recip_us", "recip_Gpix/s",
+    "avx2_us", "avx2_Gpix/s",
     "memcpy_us", "memcpy_Gpix/s");
   std::fflush(stdout);
 }
@@ -199,10 +210,13 @@ void print_sweep_header() {
  * @param timing Average times in microseconds.
  */
 void print_size_row(size_t count, const SizeTiming& timing) {
-  std::printf("%10zu %14.2f %14.3f %14.2f %14.3f %14.2f %14.3f\n",
+  std::printf(
+    "%10zu %14.2f %14.3f %14.2f %14.3f %14.2f %14.3f %14.2f %14.3f %14.2f %14.3f\n",
     count,
     timing.lut_us, gigapixels_per_second(count, timing.lut_us),
     timing.direct_us, gigapixels_per_second(count, timing.direct_us),
+    timing.recip_us, gigapixels_per_second(count, timing.recip_us),
+    timing.avx2_us, gigapixels_per_second(count, timing.avx2_us),
     timing.memcpy_us, gigapixels_per_second(count, timing.memcpy_us));
   std::fflush(stdout);
 }
@@ -210,8 +224,10 @@ void print_size_row(size_t count, const SizeTiming& timing) {
 /**
  * @brief Time one pixel count and verify the colour and copy results.
  *
- * Lookup, direct calculation, and memcpy are timed. Direct colours must match
- * the lookup table, and the copy must match the source bytes.
+ * Lookup, direct calculation, the scalar reciprocal, explicit AVX2, and
+ * memcpy are timed. Direct colours must match the lookup table. Reciprocal
+ * and AVX2 colours must match the direct result. The copy must match the
+ * source bytes.
  *
  * @param input Source pixels, at least count elements.
  * @param output Buffer for lookup colours and the memcpy destination.
@@ -220,7 +236,7 @@ void print_size_row(size_t count, const SizeTiming& timing) {
  * @param count Pixels to read and write.
  * @param timing Receives average times in microseconds.
  *
- * @return True when the direct colours match the LUT and the copy matches.
+ * @return True when every colour path matches and the copy matches.
  */
 bool benchmark_size(const int32_t* input, uint32_t* output,
   uint32_t* direct_output, const uint32_t* lut, size_t count,
@@ -239,6 +255,28 @@ bool benchmark_size(const int32_t* input, uint32_t* output,
   if (std::memcmp(output, direct_output, count * sizeof(uint32_t)) != 0) {
     std::fflush(stdout);
     std::cerr << "direct colour verification failed at " << count
+      << " pixels\n";
+    return false;
+  }
+
+  timing.recip_us = time_average_us([&]() {
+    calculate_example_linear_pixels_reciprocal<lut_size>(
+      input, output, count, lower_level, upper_level);
+  }, count);
+  if (std::memcmp(output, direct_output, count * sizeof(uint32_t)) != 0) {
+    std::fflush(stdout);
+    std::cerr << "reciprocal colour verification failed at " << count
+      << " pixels\n";
+    return false;
+  }
+
+  timing.avx2_us = time_average_us([&]() {
+    calculate_example_linear_pixels_avx2<lut_size>(
+      input, output, count, lower_level, upper_level);
+  }, count);
+  if (std::memcmp(output, direct_output, count * sizeof(uint32_t)) != 0) {
+    std::fflush(stdout);
+    std::cerr << "avx2 colour verification failed at " << count
       << " pixels\n";
     return false;
   }
@@ -297,6 +335,8 @@ int run_sweep(const size_t* counts, size_t ncounts) {
   }
 
   std::printf("direct colours verified\n");
+  std::printf("reciprocal colours verified\n");
+  std::printf("avx2 colours verified\n");
   std::printf("memcpy verified\n");
   return 0;
 }
@@ -306,9 +346,11 @@ int run_sweep(const size_t* counts, size_t ncounts) {
 /**
  * @brief Run the pixel-count sweep, or one requested count.
  *
- * With no argument, times lookup, direct calculation, and memcpy from a few
- * thousand pixels up to tens of millions. With one argument, times that pixel
- * count only. Direct colours are checked against the lookup table.
+ * With no argument, times lookup, direct calculation, the scalar reciprocal,
+ * explicit AVX2, and memcpy from a few thousand pixels up to tens of
+ * millions. With one argument, times that pixel count only. Direct colours
+ * are checked against the lookup table, and the reciprocal and AVX2 colours
+ * are checked against the direct result.
  *
  * @param argc Number of command-line arguments.
  * @param argv Command-line arguments. argv[1], when present, is the pixel count.
