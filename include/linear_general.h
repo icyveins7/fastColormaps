@@ -282,6 +282,130 @@ void apply_lut_scalar(const Tpixel* input, uint32_t* output, size_t count,
 #pragma GCC pop_options
 #endif
 
+/**
+ * @brief Scalar LUT lookup whose index uses the benchmark reciprocal.
+ *
+ * Same clamp branches as apply_lut. Inside the range the index is
+ * detail::benchmark_index, the multiply-shift that matches the integer
+ * division for this span. Other palette sizes or display bounds call
+ * apply_lut. The loop stays scalar so the timing is one table load at a time.
+ *
+ * @tparam LutSize Number of colours in the LUT, at least 1.
+ * @tparam Tpixel Input integer type, defaulting to int32_t.
+ * @tparam Tspan Signed integer type used for pixel values and level differences,
+ *   defaulting to int64_t. It must represent every Tpixel value, both display
+ *   bounds, and their difference without overflow.
+ *
+ * @param input Source pixels.
+ * @param output Destination pixels with space for count colours.
+ * @param count Number of pixels.
+ * @param lut Lookup table containing LutSize packed colours.
+ * @param lower_level Lower display bound.
+ * @param upper_level Upper display bound.
+ */
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC optimize("no-tree-vectorize")
+#endif
+template <size_t LutSize, typename Tpixel = int32_t, typename Tspan = int64_t>
+void apply_lut_scalar_reciprocal(const Tpixel* input, uint32_t* output,
+  size_t count, const uint32_t* lut, int32_t lower_level, int32_t upper_level) {
+  static_assert(LutSize >= 1);
+
+  const bool benchmark_levels = LutSize == 256
+    && lower_level == detail::benchmark_lower_level
+    && upper_level == detail::benchmark_upper_level;
+  if (!benchmark_levels) {
+    apply_lut<LutSize, Tpixel, Tspan>(
+      input, output, count, lut, lower_level, upper_level);
+    return;
+  }
+
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#elif defined(_MSC_VER)
+#pragma loop(no_vector)
+#endif
+  for (size_t i = 0; i < count; ++i) {
+    const Tspan value = input[i];
+    size_t index;
+    if (value <= lower_level) {
+      index = 0;
+    } else if (value >= upper_level) {
+      index = LutSize - 1;
+    } else {
+      const uint32_t offset = static_cast<uint32_t>(value - lower_level);
+      index = detail::benchmark_index(offset);
+    }
+    output[i] = lut[index];
+  }
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif
+
+/**
+ * @brief Calculate general-gradient colours with the reciprocal index.
+ *
+ * Same clamp and channel formula as calculate_general_linear_pixels. Inside
+ * the range the index is detail::benchmark_index instead of a 64-bit divide.
+ * Other palette sizes or display bounds use the dividing implementation.
+ * The loop stays scalar.
+ *
+ * @tparam LutSize Number of palette entries. The gradient is defined for 256.
+ * @tparam Tpixel Input integer type, defaulting to int32_t.
+ * @tparam Tspan Signed integer type used for pixel values and level differences,
+ *   defaulting to int64_t. It must represent every Tpixel value, both display
+ *   bounds, and their difference without overflow.
+ *
+ * @param input Source pixels.
+ * @param output Destination pixels with space for count colours.
+ * @param count Number of pixels.
+ * @param gradient Runtime channel lines.
+ * @param lower_level Lower display bound.
+ * @param upper_level Upper display bound.
+ */
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC optimize("no-tree-vectorize")
+#endif
+template <size_t LutSize, typename Tpixel = int32_t, typename Tspan = int64_t>
+void calculate_general_linear_pixels_reciprocal(const Tpixel* input,
+  uint32_t* output, size_t count, const LinearGradient& gradient,
+  int32_t lower_level, int32_t upper_level) {
+  static_assert(LutSize == 256);
+
+  const bool benchmark_levels = lower_level == detail::benchmark_lower_level
+    && upper_level == detail::benchmark_upper_level;
+  if (!benchmark_levels) {
+    calculate_general_linear_pixels<LutSize, Tpixel, Tspan>(
+      input, output, count, gradient, lower_level, upper_level);
+    return;
+  }
+
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#elif defined(_MSC_VER)
+#pragma loop(no_vector)
+#endif
+  for (size_t i = 0; i < count; ++i) {
+    const Tspan value = input[i];
+    size_t index;
+    if (value <= lower_level) {
+      index = 0;
+    } else if (value >= upper_level) {
+      index = LutSize - 1;
+    } else {
+      const uint32_t offset = static_cast<uint32_t>(value - lower_level);
+      index = detail::benchmark_index(offset);
+    }
+    output[i] = general_linear_color(gradient, static_cast<uint32_t>(index));
+  }
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif
+
 #if defined(__AVX2__)
 /**
  * @brief Clamp eight pixels and convert them to palette indices.
