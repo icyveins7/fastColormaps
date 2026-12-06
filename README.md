@@ -10,32 +10,38 @@ cmake --build build
 ./build/lut_baseline
 ```
 
-With no argument, the benchmark times lookup, direct calculation, a scalar reciprocal, explicit AVX2, and memcpy from 4,096 to 67,108,864 pixels. `./build/lut_baseline <number_of_pixels>` times one size.
+With no argument, the benchmark times a scalar lookup, an AVX2 gather, a general scalar gradient, general AVX2, the example-palette AVX2 path, and memcpy from 4,096 to 67,108,864 pixels. `./build/lut_baseline <number_of_pixels>` times one size.
 
 ## Measurements
 
-This run is `./build/lut_baseline` on 3 December 2026 in the cloud environment that built this branch: a virtualised Intel Xeon with AVX2, GCC 13.3, and the Release flags above. It is not a result from a local machine.
+This run is `./build/lut_baseline` on 6 December 2026 in the cloud environment that built this branch: a virtualised Intel Xeon with AVX2, GCC 13.3, and the Release flags above. It is not a result from a local machine.
 
-`recip` keeps the scalar loop and replaces the level-span division with a reciprocal multiply. That loop is left scalar so it does not pick up autovectorisation. `avx2` is the explicit AVX2 path, eight pixels at a time. GCC also turns the inlined direct division into a multiply, so the two scalar columns stay close. The AVX2 column is the gain from doing that arithmetic on eight pixels at once.
+The timed gradient is red 16 to 240, green 220 to 10, blue held at 80, and alpha 255 to 32. `lut` is the scalar lookup. `gather` is an AVX2 gather from that table. `gen` is the scalar general gradient. `genavx` is the same gradient in explicit AVX2. `exavx` is the existing example-palette AVX2 path. A grey ramp and a full 0 to 255 swing were checked against their LUTs at every size, and so was this mixed gradient.
 
-Direct colours matched the lookup table. Reciprocal and AVX2 colours matched the direct colours at every size in the sweep, and for every `int32` input.
+While the pixels fit in cache, general AVX2 stays near 1.1 Gpix/s. That beats the scalar lookup, which falls to about 0.18 Gpix/s, and loses to both the gather and the example-palette AVX2 path, which stay around 3.2 to 3.9 Gpix/s. At 67 million pixels, general AVX2 is 0.97 Gpix/s. The gather is 1.40 Gpix/s and the example path is 1.39 Gpix/s, so both lookups stay ahead once the arrays are far outside the cache. The scalar lookup remains near 0.18 Gpix/s.
 
 ```
 Average time per call (us) and throughput (Gpix/s).
-recip: scalar loop, level-span division replaced by a reciprocal multiply.
-avx2: explicit AVX2 direct colours, 8 pixels at a time.
+lut: scalar lookup. gather: AVX2 gather lookup.
+gen: scalar general gradient. genavx: AVX2 general gradient.
+exavx: existing example-palette AVX2 path.
+Timed gradient: R 16 to 240, G 220 to 10, B 80 flat, A 255 to 32.
+Also checked: grey 30,30,30,255 to 200,200,200,255;
+swing R 0 to 255, G 255 to 0, B 0 to 255, A 255 to 0.
 Each pixel reads 4 input bytes and writes 4 output bytes (Gpix/s * 8 = GB/s).
-    pixels         lut_us     lut_Gpix/s      direct_us  direct_Gpix/s       recip_us   recip_Gpix/s        avx2_us    avx2_Gpix/s      memcpy_us  memcpy_Gpix/s
-      4096           3.52          1.163           3.35          1.222           3.58          1.145           0.84          4.866           0.07         61.052
-     16384          50.55          0.324          34.84          0.470          53.75          0.305           3.40          4.823           1.24         13.265
-     65536         243.58          0.269         244.91          0.268         259.86          0.252          14.90          4.399           4.93         13.302
-    262144        1046.14          0.251        1048.63          0.250        1064.19          0.246          59.71          4.391          31.83          8.236
-   1048576        4165.13          0.252        5177.43          0.203        4853.86          0.216         284.98          3.680         245.26          4.275
-   4194304       17036.14          0.246       17439.86          0.241       17053.34          0.246        1154.78          3.632        1050.15          3.994
-  16777216       72787.63          0.230       72610.16          0.231       68773.65          0.244        4538.67          3.697        3942.30          4.256
-  67108864      286717.84          0.234      285964.05          0.235      279147.72          0.240       45203.61          1.485       16126.82          4.161
-direct colours verified
-reciprocal colours verified
-avx2 colours verified
+    pixels         lut_us     lut_Gpix/s      gather_us  gather_Gpix/s         gen_us     gen_Gpix/s      genavx_us  genavx_Gpix/s       exavx_us   exavx_Gpix/s      memcpy_us  memcpy_Gpix/s
+      4096           5.94          0.689           1.24          3.308          14.06          0.291           3.52          1.165           1.04          3.924           0.08         49.710
+     16384          42.83          0.383           4.62          3.544          67.76          0.242          14.63          1.120           4.20          3.902           1.51         10.867
+     65536         305.50          0.215          18.20          3.601         387.70          0.169          57.52          1.139          16.91          3.876           5.96         10.995
+    262144        1390.20          0.189          75.08          3.492        1691.00          0.155         231.11          1.134          68.69          3.816          40.83          6.421
+   1048576        5708.70          0.184         356.77          2.939        6832.45          0.153         962.72          1.089         320.21          3.275         299.71          3.499
+   4194304       23078.97          0.182        1314.02          3.192       26640.69          0.157        3697.69          1.134        1269.68          3.303        1150.42          3.646
+  16777216       92618.74          0.181       10936.17          1.534      111926.21          0.150       17432.71          0.962        7105.21          2.361        4589.92          3.655
+  67108864      364641.04          0.184       47952.84          1.399      437833.60          0.153       68951.20          0.973       48226.50          1.392       22233.45          3.018
+general formula verified
+mixed palette verified
+grey palette verified
+swing palette verified
+example avx2 colours verified
 memcpy verified
 ```
