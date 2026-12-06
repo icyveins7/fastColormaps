@@ -1,4 +1,5 @@
 #include "linear_avx2.h"
+#include "linear_general.h"
 #include "lut.h"
 #include "timer.h"
 
@@ -31,11 +32,22 @@ constexpr size_t maximum_iterations = 1'000'000;
  * @brief Average microseconds per call for one pixel count.
  */
 struct SizeTiming {
-  double lut_us;
-  double direct_us;
-  double recip_us;
-  double avx2_us;
+  double lut_div_us;
+  double lut_recip_us;
+  double gather_us;
+  double general_div_us;
+  double general_recip_us;
+  double general_avx2_us;
+  double example_avx2_us;
   double memcpy_us;
+};
+
+/**
+ * @brief One runtime gradient checked against its LUT.
+ */
+struct PaletteCheck {
+  const char* name;
+  LinearGradient gradient;
 };
 
 /**
@@ -185,20 +197,28 @@ double time_average_us(Tkernel&& kernel, size_t count) {
 void print_sweep_header() {
   std::printf(
     "Average time per call (us) and throughput (Gpix/s).\n"
-    "recip: scalar loop, level-span division replaced by a reciprocal multiply.\n"
-#if defined(__AVX2__)
-    "avx2: explicit AVX2 direct colours, 8 pixels at a time.\n"
-#else
-    "avx2: scalar fallback, AVX2 was not enabled at compile time.\n"
-#endif
+    "lutdiv: scalar lookup, 64-bit index division, one pixel at a time.\n"
+    "lutrec: scalar lookup, reciprocal index, one pixel at a time.\n"
+    "gather: AVX2 gather lookup, reciprocal index.\n"
+    "gendiv: scalar general gradient, 64-bit index division.\n"
+    "genrec: scalar general gradient, reciprocal index.\n"
+    "genavx: AVX2 general gradient. exavx: example-palette AVX2.\n"
+    "Timed gradient: R 16 to 240, G 220 to 10, B 80 flat, A 255 to 32.\n"
+    "Also checked: grey 30,30,30,255 to 200,200,200,255;\n"
+    "swing R 0 to 255, G 255 to 0, B 0 to 255, A 255 to 0.\n"
     "Each pixel reads 4 input bytes and writes 4 output bytes"
     " (Gpix/s * 8 = GB/s).\n");
-  std::printf("%10s %14s %14s %14s %14s %14s %14s %14s %14s %14s %14s\n",
+  std::printf(
+    "%10s %14s %14s %14s %14s %14s %14s %14s %14s %14s %14s"
+    " %14s %14s %14s %14s %14s %14s\n",
     "pixels",
-    "lut_us", "lut_Gpix/s",
-    "direct_us", "direct_Gpix/s",
-    "recip_us", "recip_Gpix/s",
-    "avx2_us", "avx2_Gpix/s",
+    "lutdiv_us", "lutdiv_Gpix/s",
+    "lutrec_us", "lutrec_Gpix/s",
+    "gather_us", "gather_Gpix/s",
+    "gendiv_us", "gendiv_Gpix/s",
+    "genrec_us", "genrec_Gpix/s",
+    "genavx_us", "genavx_Gpix/s",
+    "exavx_us", "exavx_Gpix/s",
     "memcpy_us", "memcpy_Gpix/s");
   std::fflush(stdout);
 }
@@ -211,93 +231,220 @@ void print_sweep_header() {
  */
 void print_size_row(size_t count, const SizeTiming& timing) {
   std::printf(
-    "%10zu %14.2f %14.3f %14.2f %14.3f %14.2f %14.3f %14.2f %14.3f %14.2f %14.3f\n",
+    "%10zu %14.2f %14.3f %14.2f %14.3f %14.2f %14.3f %14.2f %14.3f %14.2f %14.3f"
+    " %14.2f %14.3f %14.2f %14.3f %14.2f %14.3f\n",
     count,
-    timing.lut_us, gigapixels_per_second(count, timing.lut_us),
-    timing.direct_us, gigapixels_per_second(count, timing.direct_us),
-    timing.recip_us, gigapixels_per_second(count, timing.recip_us),
-    timing.avx2_us, gigapixels_per_second(count, timing.avx2_us),
+    timing.lut_div_us, gigapixels_per_second(count, timing.lut_div_us),
+    timing.lut_recip_us, gigapixels_per_second(count, timing.lut_recip_us),
+    timing.gather_us, gigapixels_per_second(count, timing.gather_us),
+    timing.general_div_us, gigapixels_per_second(count, timing.general_div_us),
+    timing.general_recip_us, gigapixels_per_second(count, timing.general_recip_us),
+    timing.general_avx2_us, gigapixels_per_second(count, timing.general_avx2_us),
+    timing.example_avx2_us, gigapixels_per_second(count, timing.example_avx2_us),
     timing.memcpy_us, gigapixels_per_second(count, timing.memcpy_us));
   std::fflush(stdout);
 }
 
 /**
- * @brief Time one pixel count and verify the colour and copy results.
+ * @brief Report a colour mismatch.
  *
- * Lookup, direct calculation, the scalar reciprocal, explicit AVX2, and
- * memcpy are timed. Direct colours must match the lookup table. Reciprocal
- * and AVX2 colours must match the direct result. The copy must match the
- * source bytes.
+ * @param what Path and palette that failed.
+ * @param count Pixel count that failed.
+ *
+ * @return False.
+ */
+bool report_mismatch(const char* what, size_t count) {
+  std::fflush(stdout);
+  std::cerr << what << " verification failed at " << count << " pixels\n";
+  return false;
+}
+
+/**
+ * @brief Compare one gradient's lookup, gather, and direct paths to the LUT.
+ *
+ * @param input Source pixels.
+ * @param reference Buffer that receives the scalar LUT result.
+ * @param trial Buffer reused by the paths under test.
+ * @param count Number of pixels.
+ * @param palette Gradient and its name.
+ *
+ * @return True when every lookup and direct path matches the dividing LUT.
+ */
+bool verify_gradient(const int32_t* input, uint32_t* reference, uint32_t* trial,
+  size_t count, const PaletteCheck& palette) {
+  std::array<uint32_t, lut_size> lut{};
+  fill_general_linear_lut(lut.data(), palette.gradient);
+  apply_lut<lut_size>(input, reference, count, lut.data(),
+    lower_level, upper_level);
+
+  apply_lut_scalar_reciprocal<lut_size>(input, trial, count, lut.data(),
+    lower_level, upper_level);
+  if (std::memcmp(reference, trial, count * sizeof(uint32_t)) != 0) {
+    return report_mismatch(palette.name, count);
+  }
+
+  calculate_general_linear_pixels<lut_size>(
+    input, trial, count, palette.gradient, lower_level, upper_level);
+  if (std::memcmp(reference, trial, count * sizeof(uint32_t)) != 0) {
+    return report_mismatch(palette.name, count);
+  }
+
+  calculate_general_linear_pixels_reciprocal<lut_size>(
+    input, trial, count, palette.gradient, lower_level, upper_level);
+  if (std::memcmp(reference, trial, count * sizeof(uint32_t)) != 0) {
+    return report_mismatch(palette.name, count);
+  }
+
+  apply_lut_avx2<lut_size>(input, trial, count, lut.data(),
+    lower_level, upper_level);
+  if (std::memcmp(reference, trial, count * sizeof(uint32_t)) != 0) {
+    return report_mismatch(palette.name, count);
+  }
+
+  calculate_general_linear_pixels_avx2<lut_size>(
+    input, trial, count, palette.gradient, lower_level, upper_level);
+  if (std::memcmp(reference, trial, count * sizeof(uint32_t)) != 0) {
+    return report_mismatch(palette.name, count);
+  }
+  return true;
+}
+
+/**
+ * @brief Time one pixel count and verify every colour path.
+ *
+ * The timed gradient is palettes[0]. Every palette is checked against its
+ * LUT. The example-palette AVX2 path is checked against the example LUT.
  *
  * @param input Source pixels, at least count elements.
- * @param output Buffer for lookup colours and the memcpy destination.
- * @param direct_output Buffer for directly calculated colours.
- * @param lut Packed example palette.
+ * @param output Working buffer and memcpy destination.
+ * @param trial Second colour buffer.
+ * @param example_lut Packed example palette.
  * @param count Pixels to read and write.
+ * @param palettes Gradients to verify. The first one is timed.
+ * @param npalettes Number of gradients.
  * @param timing Receives average times in microseconds.
  *
- * @return True when every colour path matches and the copy matches.
+ * @return True when every check matches.
  */
-bool benchmark_size(const int32_t* input, uint32_t* output,
-  uint32_t* direct_output, const uint32_t* lut, size_t count,
-  SizeTiming& timing) {
+bool benchmark_size(const int32_t* input, uint32_t* output, uint32_t* trial,
+  const uint32_t* example_lut, size_t count, const PaletteCheck* palettes,
+  size_t npalettes, SizeTiming& timing) {
   const size_t bytes = count * sizeof(int32_t);
+  const LinearGradient& timed = palettes[0].gradient;
+  std::array<uint32_t, lut_size> timed_lut{};
+  fill_general_linear_lut(timed_lut.data(), timed);
 
-  timing.lut_us = time_average_us([&]() {
-    apply_lut<lut_size>(input, output, count, lut, lower_level, upper_level);
+  timing.lut_div_us = time_average_us([&]() {
+    apply_lut_scalar<lut_size>(input, output, count, timed_lut.data(),
+      lower_level, upper_level);
   }, count);
 
-  timing.direct_us = time_average_us([&]() {
-    calculate_example_linear_pixels<lut_size>(
-      input, direct_output, count, lower_level, upper_level);
+  timing.lut_recip_us = time_average_us([&]() {
+    apply_lut_scalar_reciprocal<lut_size>(input, trial, count, timed_lut.data(),
+      lower_level, upper_level);
   }, count);
-
-  if (std::memcmp(output, direct_output, count * sizeof(uint32_t)) != 0) {
-    std::fflush(stdout);
-    std::cerr << "direct colour verification failed at " << count
-      << " pixels\n";
-    return false;
+  if (std::memcmp(output, trial, count * sizeof(uint32_t)) != 0) {
+    return report_mismatch("scalar reciprocal lookup", count);
   }
 
-  timing.recip_us = time_average_us([&]() {
-    calculate_example_linear_pixels_reciprocal<lut_size>(
-      input, output, count, lower_level, upper_level);
+  timing.gather_us = time_average_us([&]() {
+    apply_lut_avx2<lut_size>(input, trial, count, timed_lut.data(),
+      lower_level, upper_level);
   }, count);
-  if (std::memcmp(output, direct_output, count * sizeof(uint32_t)) != 0) {
-    std::fflush(stdout);
-    std::cerr << "reciprocal colour verification failed at " << count
-      << " pixels\n";
-    return false;
+  if (std::memcmp(output, trial, count * sizeof(uint32_t)) != 0) {
+    return report_mismatch("gather", count);
   }
 
-  timing.avx2_us = time_average_us([&]() {
+  timing.general_div_us = time_average_us([&]() {
+    calculate_general_linear_pixels<lut_size>(
+      input, trial, count, timed, lower_level, upper_level);
+  }, count);
+  if (std::memcmp(output, trial, count * sizeof(uint32_t)) != 0) {
+    return report_mismatch("general scalar division", count);
+  }
+
+  timing.general_recip_us = time_average_us([&]() {
+    calculate_general_linear_pixels_reciprocal<lut_size>(
+      input, trial, count, timed, lower_level, upper_level);
+  }, count);
+  if (std::memcmp(output, trial, count * sizeof(uint32_t)) != 0) {
+    return report_mismatch("general scalar reciprocal", count);
+  }
+
+  timing.general_avx2_us = time_average_us([&]() {
+    calculate_general_linear_pixels_avx2<lut_size>(
+      input, trial, count, timed, lower_level, upper_level);
+  }, count);
+  if (std::memcmp(output, trial, count * sizeof(uint32_t)) != 0) {
+    return report_mismatch("general avx2", count);
+  }
+
+  for (size_t p = 1; p < npalettes; ++p) {
+    if (!verify_gradient(input, output, trial, count, palettes[p])) {
+      return false;
+    }
+  }
+
+  timing.example_avx2_us = time_average_us([&]() {
     calculate_example_linear_pixels_avx2<lut_size>(
-      input, output, count, lower_level, upper_level);
+      input, trial, count, lower_level, upper_level);
   }, count);
-  if (std::memcmp(output, direct_output, count * sizeof(uint32_t)) != 0) {
-    std::fflush(stdout);
-    std::cerr << "avx2 colour verification failed at " << count
-      << " pixels\n";
-    return false;
+  apply_lut<lut_size>(input, output, count, example_lut,
+    lower_level, upper_level);
+  if (std::memcmp(output, trial, count * sizeof(uint32_t)) != 0) {
+    return report_mismatch("example avx2", count);
   }
 
   timing.memcpy_us = time_average_us([&]() {
     std::memcpy(output, input, bytes);
   }, count);
-
   if (std::memcmp(output, input, bytes) != 0) {
-    std::fflush(stdout);
-    std::cerr << "memcpy verification failed at " << count << " pixels\n";
-    return false;
+    return report_mismatch("memcpy", count);
   }
   return true;
+}
+
+/**
+ * @brief Hide a byte from constant folding.
+ *
+ * @param value Byte to return.
+ *
+ * @return The same byte, loaded through volatile storage.
+ */
+uint8_t runtime_byte(uint8_t value) {
+  volatile uint8_t hidden = value;
+  return hidden;
+}
+
+/**
+ * @brief Build a gradient whose channel bytes are runtime values.
+ *
+ * @param r0 Red at index 0.
+ * @param g0 Green at index 0.
+ * @param b0 Blue at index 0.
+ * @param a0 Alpha at index 0.
+ * @param r1 Red at index 255.
+ * @param g1 Green at index 255.
+ * @param b1 Blue at index 255.
+ * @param a1 Alpha at index 255.
+ *
+ * @return Gradient with runtime slopes and intercepts.
+ */
+LinearGradient runtime_gradient(uint8_t r0, uint8_t g0, uint8_t b0, uint8_t a0,
+  uint8_t r1, uint8_t g1, uint8_t b1, uint8_t a1) {
+  const Rgba8 start{
+    runtime_byte(r0), runtime_byte(g0), runtime_byte(b0), runtime_byte(a0)};
+  const Rgba8 end{
+    runtime_byte(r1), runtime_byte(g1), runtime_byte(b1), runtime_byte(a1)};
+  return make_linear_gradient(start, end);
 }
 
 /**
  * @brief Allocate buffers, fill inputs, and time each requested pixel count.
  *
  * Input values are generated once, up to the largest count, with a fixed
- * seed. Smaller counts use a prefix of that buffer.
+ * seed. Smaller counts use a prefix of that buffer. The timed gradient is
+ * the mixed one. Grey and full-swing gradients are checked at every size.
  *
  * @param counts Pixel counts to measure, in the order to print.
  * @param ncounts Number of entries in counts.
@@ -305,6 +452,18 @@ bool benchmark_size(const int32_t* input, uint32_t* output,
  * @return Zero when every count verifies, nonzero otherwise.
  */
 int run_sweep(const size_t* counts, size_t ncounts) {
+  if (!general_linear_formula_holds()) {
+    std::cerr << "general gradient formula verification failed\n";
+    return 1;
+  }
+
+  const PaletteCheck palettes[] = {
+    {"mixed", runtime_gradient(16, 220, 80, 255, 240, 10, 80, 32)},
+    {"grey", runtime_gradient(30, 30, 30, 255, 200, 200, 200, 255)},
+    {"swing", runtime_gradient(0, 255, 0, 255, 255, 0, 255, 0)}
+  };
+  constexpr size_t npalettes = sizeof(palettes) / sizeof(palettes[0]);
+
   size_t max_count = 0;
   for (size_t i = 0; i < ncounts; ++i) {
     max_count = std::max(max_count, counts[i]);
@@ -312,9 +471,9 @@ int run_sweep(const size_t* counts, size_t ncounts) {
 
   std::vector<int32_t> input(max_count);
   std::vector<uint32_t> output(max_count);
-  std::vector<uint32_t> direct_output(max_count);
-  std::array<uint32_t, lut_size> lut;
-  make_example_linear_lut<lut_size>(lut.data());
+  std::vector<uint32_t> trial(max_count);
+  std::array<uint32_t, lut_size> example_lut{};
+  make_example_linear_lut<lut_size>(example_lut.data());
 
   std::mt19937 rng(42);
   std::uniform_int_distribution<int32_t> distribution(
@@ -324,19 +483,44 @@ int run_sweep(const size_t* counts, size_t ncounts) {
     value = distribution(rng);
   }
 
+  int32_t tail_input[32];
+  tail_input[0] = std::numeric_limits<int32_t>::min();
+  tail_input[1] = lower_level;
+  tail_input[2] = lower_level + 1;
+  tail_input[3] = 0;
+  tail_input[4] = upper_level - 1;
+  tail_input[5] = upper_level;
+  tail_input[6] = std::numeric_limits<int32_t>::max();
+  for (size_t i = 7; i < 32; ++i) {
+    tail_input[i] = static_cast<int32_t>(i * 1000003);
+  }
+  uint32_t tail_reference[32];
+  uint32_t tail_trial[32];
+  const size_t tail_counts[] = {1, 7, 8, 9, 17, 31};
+  for (size_t count : tail_counts) {
+    for (size_t p = 0; p < npalettes; ++p) {
+      if (!verify_gradient(tail_input, tail_reference, tail_trial, count,
+          palettes[p])) {
+        return 1;
+      }
+    }
+  }
+
   print_sweep_header();
   for (size_t i = 0; i < ncounts; ++i) {
     SizeTiming timing{};
-    if (!benchmark_size(input.data(), output.data(), direct_output.data(),
-        lut.data(), counts[i], timing)) {
+    if (!benchmark_size(input.data(), output.data(), trial.data(),
+        example_lut.data(), counts[i], palettes, npalettes, timing)) {
       return 1;
     }
     print_size_row(counts[i], timing);
   }
 
-  std::printf("direct colours verified\n");
-  std::printf("reciprocal colours verified\n");
-  std::printf("avx2 colours verified\n");
+  std::printf("general formula verified\n");
+  std::printf("mixed palette verified\n");
+  std::printf("grey palette verified\n");
+  std::printf("swing palette verified\n");
+  std::printf("example avx2 colours verified\n");
   std::printf("memcpy verified\n");
   return 0;
 }
@@ -346,11 +530,12 @@ int run_sweep(const size_t* counts, size_t ncounts) {
 /**
  * @brief Run the pixel-count sweep, or one requested count.
  *
- * With no argument, times lookup, direct calculation, the scalar reciprocal,
- * explicit AVX2, and memcpy from a few thousand pixels up to tens of
- * millions. With one argument, times that pixel count only. Direct colours
- * are checked against the lookup table, and the reciprocal and AVX2 colours
- * are checked against the direct result.
+ * With no argument, times dividing and reciprocal scalar lookups, an AVX2
+ * gather, dividing and reciprocal scalar gradients, general AVX2, the
+ * example-palette AVX2 path, and memcpy from a few thousand pixels up to
+ * tens of millions. With one argument, times that pixel count only. Each
+ * colour path is checked against the LUT for a mixed gradient, a grey
+ * gradient, and a full-swing gradient.
  *
  * @param argc Number of command-line arguments.
  * @param argv Command-line arguments. argv[1], when present, is the pixel count.
